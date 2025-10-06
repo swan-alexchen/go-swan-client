@@ -263,38 +263,55 @@ func (cmdDeal *CmdDeal) sendDeals2Miner(taskName string, outputDir string, fileD
 			index++
 			dealConfig.MinerFid = minerFid
 
-			cost := "0"
+			maxRetries := 10
+			sleepTime := time.Second * 1
+
 			var dealCid string
 			var allocationId uint64
-			if cmdDeal.MarketVersion == libconstants.MARKET_VERSION_2 {
-				if cmdDeal.Type == libconstants.DEAL_TYPE_DDO {
-					dealConfig.Duration = verifreg.MinimumVerifiedAllocationTerm
-					allocationId, err = boost.GetClient(cmdDeal.SwanRepo).WithClient(lotusClient).AllocateDeal(&dealConfig)
-				} else {
-					dealCid, err = boost.GetClient(cmdDeal.SwanRepo).WithClient(lotusClient).StartDeal(&dealConfig)
-				}
-			} else {
-				var cidPtr *string
-				cidPtr, err = lotusClient.LotusClientStartDeal(&dealConfig)
-				if err == nil {
-					dealCid = *cidPtr
-					dealInfo, err := lotusClient.LotusClientGetDealInfo(*cidPtr)
-					if err != nil {
-						logs.GetLogger().Error(err)
-						cost = "fail"
+			var cost string = "0"
+			currentAttemptErr := error(nil)
+
+			for retry := 0; retry < maxRetries; retry++ {
+				currentAttemptErr = nil
+
+				if cmdDeal.MarketVersion == libconstants.MARKET_VERSION_2 {
+					if cmdDeal.Type == libconstants.DEAL_TYPE_DDO {
+						dealConfig.Duration = verifreg.MinimumVerifiedAllocationTerm
+						allocationId, currentAttemptErr = boost.GetClient(cmdDeal.SwanRepo).WithClient(lotusClient).AllocateDeal(&dealConfig)
 					} else {
-						cost = dealInfo.CostComputed
+						dealCid, currentAttemptErr = boost.GetClient(cmdDeal.SwanRepo).WithClient(lotusClient).StartDeal(&dealConfig)
+					}
+				} else {
+					var cidPtr *string
+					cidPtr, currentAttemptErr = lotusClient.LotusClientStartDeal(&dealConfig)
+					if currentAttemptErr == nil {
+						dealCid = *cidPtr
+						dealInfo, getDealInfoErr := lotusClient.LotusClientGetDealInfo(*cidPtr)
+						if getDealInfoErr != nil {
+							logs.GetLogger().Error(getDealInfoErr)
+							cost = "fail"
+						} else {
+							cost = dealInfo.CostComputed
+						}
 					}
 				}
+
+				if currentAttemptErr == nil {
+					break // Deal sent successfully, break retry loop
+				}
+
+				logs.GetLogger().Warnf("%d/%d deal sent failed, task name: %s, car file: %s, start epoch: %d, miner: %s, error: %v, retrying in %v...", index, total, taskName, fileDesc.CarFilePath, dealConfig.StartEpoch, dealConfig.MinerFid, currentAttemptErr, sleepTime)
+				time.Sleep(sleepTime)
+				sleepTime *= 2 // Exponential backoff
 			}
 
-			if err != nil {
+			if currentAttemptErr != nil { // All retries failed
 				deals = append(deals, &libmodel.DealInfo{
 					MinerFid:   dealConfig.MinerFid,
 					StartEpoch: int(dealConfig.StartEpoch),
 					Cost:       "fail",
 				})
-				logs.GetLogger().Infof("%d/%d deal sent failed, task name: %s, car file: %s, start epoch: %d, miner: %s, error: %v", index, total, taskName, fileDesc.CarFilePath, dealConfig.StartEpoch, dealConfig.MinerFid, err)
+				logs.GetLogger().Errorf("%d/%d deal sent failed after %d retries, task name: %s, car file: %s, start epoch: %d, miner: %s, error: %v", index, total, maxRetries, taskName, fileDesc.CarFilePath, dealConfig.StartEpoch, dealConfig.MinerFid, currentAttemptErr)
 				continue
 			}
 
